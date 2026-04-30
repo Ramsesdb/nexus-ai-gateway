@@ -2010,7 +2010,7 @@ const server = Bun.serve({
         let aborted = false;
         const triedIndices = new Set<number>();
         // TEMP DEBUG: once-per-request flag to log provider 4xx details for the
-        // "Invalid messages format" investigation in the Wallex tool-use loop.
+        // "Invalid messages format" investigation in the Bolsio tool-use loop.
         let debug4xxLogged = false;
         const log4xxOnce = (serviceName: string, status: number, err: unknown, resolvedModel: string | undefined) => {
           if (debug4xxLogged) return;
@@ -2839,7 +2839,7 @@ const server = Bun.serve({
 
               // If the upstream stream finished with tool_calls, synthesize
               // a final chunk carrying `finish_reason: 'tool_calls'` so the
-              // client (e.g. Wallex's _ToolCallAccumulator) knows the
+              // client (e.g. Bolsio's _ToolCallAccumulator) knows the
               // tool-calling phase is complete. Provider deltas in this
               // gateway always carry `finish_reason: null`, so without this
               // chunk the client never sees the terminal signal before
