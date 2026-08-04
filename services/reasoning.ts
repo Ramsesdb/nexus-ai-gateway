@@ -66,27 +66,42 @@ export function isReasoningModel(model: string | undefined | null): boolean {
 }
 
 /**
- * Add the reasoning reserve to `max_tokens` when the resolved model reasons.
+ * Add the reasoning reserve to whichever output cap the options carry.
  *
- * Returns the options unchanged when the model doesn't reason, when no
- * `max_tokens` was requested (no cap to blow), or when the cap is already
- * comfortably above the reserve — in that last case the caller has clearly
- * budgeted for thinking already.
+ * MUST inspect both spellings. Provider subclasses may normalize the caller's
+ * `max_tokens` into `max_completion_tokens` before the base class runs — Cerebras
+ * does exactly that in `sanitizeOptions()` — so a reserve that only looked at
+ * `max_tokens` silently did nothing on that path, and a caller's `max_tokens: 30`
+ * reached the model as a 30-token ceiling that the thinking consumed whole.
+ *
+ * Returns the options unchanged when the model doesn't reason, when no cap was
+ * requested (nothing to blow), or when the cap already dwarfs the reserve — in
+ * that last case the caller has clearly budgeted for thinking themselves.
  */
-export function withReasoningReserve<T extends { max_tokens?: number }>(
-  options: T,
-  resolvedModel: string | undefined | null,
-): T {
-  const cap = options.max_tokens;
-  if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0) return options;
+export function withReasoningReserve<
+  T extends { max_tokens?: number; max_completion_tokens?: number },
+>(options: T, resolvedModel: string | undefined | null): T {
+  const usable = (v: number | undefined): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0;
+
+  // Whichever key is actually present is the one to extend; keep it, so a
+  // provider that only accepts one spelling still gets the one it wants.
+  const key: 'max_completion_tokens' | 'max_tokens' | null = usable(
+    options.max_completion_tokens,
+  )
+    ? 'max_completion_tokens'
+    : usable(options.max_tokens)
+      ? 'max_tokens'
+      : null;
+  if (key === null) return options;
   if (!isReasoningModel(resolvedModel)) return options;
 
+  const cap = options[key] as number;
   const reserve = reasoningTokenReserve();
   if (reserve === 0) return options;
-  // Already generous: the caller left room for thinking on their own.
   if (cap >= reserve * 4) return options;
 
-  return { ...options, max_tokens: cap + reserve };
+  return { ...options, [key]: cap + reserve };
 }
 
 /**

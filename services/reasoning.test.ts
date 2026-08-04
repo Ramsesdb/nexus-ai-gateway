@@ -118,6 +118,37 @@ describe('reasoning', () => {
       expect(opts.max_tokens).toBe(20);
     });
 
+    // The Cerebras path: sanitizeOptions() collapses the caller's max_tokens into
+    // max_completion_tokens BEFORE the base class runs, so a reserve that only
+    // looked at max_tokens did nothing and the model got a 30-token ceiling that
+    // its thinking consumed whole (measured: 27 reasoning tokens, finish=length).
+    test('extends max_completion_tokens when that is the key present', () => {
+      const out = withReasoningReserve({ max_completion_tokens: 30 }, 'gpt-oss-120b');
+      expect(out.max_completion_tokens).toBe(30 + 1024);
+    });
+
+    test('keeps the key the provider expects — does not switch spellings', () => {
+      type Caps = { max_tokens?: number; max_completion_tokens?: number };
+      const modern: Caps = { max_completion_tokens: 30 };
+      expect(withReasoningReserve(modern, 'gpt-oss-120b').max_tokens).toBeUndefined();
+      const legacy: Caps = { max_tokens: 30 };
+      expect(withReasoningReserve(legacy, 'gpt-oss-120b').max_completion_tokens).toBeUndefined();
+    });
+
+    test('max_completion_tokens wins when both are present', () => {
+      const out = withReasoningReserve(
+        { max_tokens: 30, max_completion_tokens: 40 },
+        'gpt-oss-120b',
+      );
+      expect(out.max_completion_tokens).toBe(40 + 1024);
+      expect(out.max_tokens).toBe(30);
+    });
+
+    test('a generous max_completion_tokens is left alone', () => {
+      const opts = { max_completion_tokens: 40960 };
+      expect(withReasoningReserve(opts, 'gpt-oss-120b')).toEqual(opts);
+    });
+
     test('ignores non-positive and non-finite caps', () => {
       expect(withReasoningReserve({ max_tokens: 0 }, 'gpt-oss-120b').max_tokens).toBe(0);
       expect(withReasoningReserve({ max_tokens: -1 }, 'gpt-oss-120b').max_tokens).toBe(-1);
