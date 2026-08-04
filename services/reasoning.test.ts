@@ -2,11 +2,16 @@ import { describe, test, expect, afterEach } from 'bun:test';
 import {
   isReasoningModel,
   isReasoningBudgetExhausted,
+  firstTokenTimeoutFor,
   reasoningTokenReserve,
   withReasoningReserve,
 } from './reasoning';
 
-const ENV_KEYS = ['REASONING_MODEL_PATTERNS', 'REASONING_TOKEN_RESERVE'] as const;
+const ENV_KEYS = [
+  'REASONING_MODEL_PATTERNS',
+  'REASONING_TOKEN_RESERVE',
+  'REASONING_FIRST_TOKEN_TIMEOUT_MS',
+] as const;
 
 afterEach(() => {
   for (const k of ENV_KEYS) delete process.env[k];
@@ -117,6 +122,42 @@ describe('reasoning', () => {
       expect(withReasoningReserve({ max_tokens: 0 }, 'gpt-oss-120b').max_tokens).toBe(0);
       expect(withReasoningReserve({ max_tokens: -1 }, 'gpt-oss-120b').max_tokens).toBe(-1);
       expect(withReasoningReserve({ max_tokens: NaN }, 'gpt-oss-120b').max_tokens).toBeNaN();
+    });
+  });
+
+  describe('firstTokenTimeoutFor', () => {
+    // Measured: openai/gpt-oss-20b:free failed with "First token timeout after
+    // 5000ms" on every call, because it thinks for seconds before emitting content.
+    test('extends the budget for a reasoning model', () => {
+      expect(firstTokenTimeoutFor(5000, 'openai/gpt-oss-20b:free')).toBe(20000);
+    });
+
+    test('leaves non-reasoning models on the base budget', () => {
+      expect(firstTokenTimeoutFor(5000, 'llama-3.3-70b-versatile')).toBe(5000);
+    });
+
+    test('honours the env override', () => {
+      process.env.REASONING_FIRST_TOKEN_TIMEOUT_MS = '45000';
+      expect(firstTokenTimeoutFor(5000, 'gpt-oss-120b')).toBe(45000);
+    });
+
+    test('never shortens the operator budget', () => {
+      process.env.REASONING_FIRST_TOKEN_TIMEOUT_MS = '1000';
+      expect(firstTokenTimeoutFor(30000, 'gpt-oss-120b')).toBe(30000);
+    });
+
+    test('a disabled timeout stays disabled', () => {
+      expect(firstTokenTimeoutFor(0, 'gpt-oss-120b')).toBe(0);
+      expect(firstTokenTimeoutFor(-1, 'gpt-oss-120b')).toBe(-1);
+    });
+
+    test('garbage overrides fall back to the default', () => {
+      process.env.REASONING_FIRST_TOKEN_TIMEOUT_MS = 'soon';
+      expect(firstTokenTimeoutFor(5000, 'gpt-oss-120b')).toBe(20000);
+    });
+
+    test('an unknown model gets the base budget', () => {
+      expect(firstTokenTimeoutFor(5000, undefined)).toBe(5000);
     });
   });
 

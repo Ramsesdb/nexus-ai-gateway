@@ -90,6 +90,32 @@ export function withReasoningReserve<T extends { max_tokens?: number }>(
 }
 
 /**
+ * First-token budget for a model that thinks before it speaks.
+ *
+ * `FIRST_TOKEN_TIMEOUT_MS` exists to abandon a provider that never starts
+ * responding. A reasoning model, though, legitimately emits nothing for several
+ * seconds while it works — measured on this gateway, OpenRouter's
+ * `openai/gpt-oss-20b:free` blew a 5000ms budget every time and was recorded as
+ * a failure even when the upstream was healthy. Reasoning models therefore get a
+ * separate, longer budget; override with `REASONING_FIRST_TOKEN_TIMEOUT_MS`.
+ *
+ * Returns the base timeout untouched for non-reasoning models, and honours a
+ * disabled timeout (`<= 0`) in both cases.
+ */
+export function firstTokenTimeoutFor(
+  baseTimeoutMs: number,
+  resolvedModel: string | undefined | null,
+): number {
+  if (baseTimeoutMs <= 0) return baseTimeoutMs; // disabled stays disabled
+  if (!isReasoningModel(resolvedModel)) return baseTimeoutMs;
+
+  const raw = Number(process.env.REASONING_FIRST_TOKEN_TIMEOUT_MS);
+  const configured = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 20000;
+  // Never shorten the operator's budget — only extend it.
+  return Math.max(baseTimeoutMs, configured);
+}
+
+/**
  * True when an empty completion is explained by the reasoning stream having
  * eaten the whole budget. Used to decide whether one retry with a bigger
  * budget is worth it before rotating to another provider.

@@ -15,6 +15,7 @@ import type {
 } from '../types';
 import { logger } from '../logger';
 import { withReasoningReserve } from './reasoning';
+import { reconcileOutputCaps } from './token-caps';
 
 /**
  * Configuration options for OpenAI-compatible services
@@ -49,6 +50,17 @@ export abstract class BaseOpenAIService implements AIService {
     public lastStreamSawReasoning = false;
     /** `finish_reason` from the last stream, or null if the upstream never sent one. */
     public lastStreamFinishReason: string | null = null;
+
+    /**
+     * The model this service falls back to when the request carries none — i.e.
+     * on `auto` routes and display-name pins, where index.ts strips the model.
+     * Exposed so the retry loop can size the first-token timeout: reasoning models
+     * stay silent for seconds while they think, and the caller has no other way to
+     * know which model is actually about to run.
+     */
+    public get configuredModel(): string {
+        return this.model;
+    }
 
     constructor(options: OpenAIServiceOptions) {
         this.provider = options.provider;
@@ -99,8 +111,9 @@ export abstract class BaseOpenAIService implements AIService {
                 messages: this.formatMessages(messages),
                 model: resolvedModel,
                 stream: true,
-                ...this.extraParams,
-                ...tunedOptions,
+                // Collapses max_tokens / max_completion_tokens into one key:
+                // Cerebras hard-rejects a body carrying both. See token-caps.ts.
+                ...reconcileOutputCaps(this.extraParams, tunedOptions),
             });
 
             for await (const chunk of completion) {
@@ -159,8 +172,7 @@ export abstract class BaseOpenAIService implements AIService {
                 messages: this.formatMessages(messages),
                 model: resolvedModel,
                 stream: false,
-                ...this.extraParams,
-                ...tunedOptions,
+                ...reconcileOutputCaps(this.extraParams, tunedOptions),
             });
 
             return completion;

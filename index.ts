@@ -61,6 +61,7 @@ import {
   type BucketDecision,
 } from './services/rate-limiter';
 import { classifyUpstreamError, type UpstreamErrorKind } from './services/retry-classifier';
+import { firstTokenTimeoutFor } from './services/reasoning';
 
 // Rate-limit env defaults are read once at module load (env doesn't change at
 // runtime). Kill switch lives here so the request handler can short-circuit
@@ -2586,8 +2587,20 @@ const server = Bun.serve({
                   // Response has already been returned to the client.
                   // We additionally close the pending generator so the upstream
                   // fetch doesn't keep running in the background after timeout.
+                  // A reasoning model stays silent while it thinks, so the base
+                  // budget would abandon a perfectly healthy provider — measured:
+                  // openai/gpt-oss-20b:free blew 5000ms on every call. Size the
+                  // budget to the model that is actually about to run, which on a
+                  // stripped route is the service's configured default.
+                  const effectiveModel =
+                    streamOptions.model || (service as any).configuredModel || undefined;
+                  const firstTokenBudgetMs = firstTokenTimeoutFor(
+                    CONFIG.firstTokenTimeoutMs,
+                    effectiveModel,
+                  );
+
                   const firstResult = await (async () => {
-                    if (started || CONFIG.firstTokenTimeoutMs <= 0) {
+                    if (started || firstTokenBudgetMs <= 0) {
                       return gen.next();
                     }
 
@@ -2598,9 +2611,9 @@ const server = Bun.serve({
                         timeoutId = setTimeout(
                           () => {
                             timedOut = true;
-                            reject(new Error(`First token timeout after ${CONFIG.firstTokenTimeoutMs}ms`));
+                            reject(new Error(`First token timeout after ${firstTokenBudgetMs}ms`));
                           },
-                          CONFIG.firstTokenTimeoutMs
+                          firstTokenBudgetMs
                         );
                       });
                       return await Promise.race([gen.next(), timeoutPromise]);
