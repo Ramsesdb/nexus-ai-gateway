@@ -4,6 +4,75 @@ import { classifyUpstreamError } from './retry-classifier';
 const PROVIDER = 'TestProvider (Key #1)';
 
 describe('retry-classifier', () => {
+  // Regression suite for the failover-killing bug: a stale gateway-owned model
+  // id (e.g. an OpenRouter default whose `:free` variant was retired) made every
+  // request that touched that provider first return 400 to the client instead of
+  // rotating — `auto` included.
+  describe('404/410 ownership', () => {
+    test('gateway-owned 404 -> retryable (rotate, do not blame the client)', () => {
+      const decision = classifyUpstreamError({
+        status: 404,
+        bodyText:
+          '{"error":{"message":"This model is unavailable for free. The paid version is available now - use this slug instead: openai/gpt-oss-120b"}}',
+        providerName: 'OpenRouter (Key #1)',
+        modelOwnedByGateway: true,
+      });
+      expect(decision.kind).toBe('retryable');
+    });
+
+    test('gateway-owned 410 -> retryable (provider retired our default)', () => {
+      const decision = classifyUpstreamError({
+        status: 410,
+        providerName: 'Cloudflare (Key #3)',
+        modelOwnedByGateway: true,
+      });
+      expect(decision.kind).toBe('retryable');
+    });
+
+    test('client-supplied 404 -> failFast 400 (do not burn the pool)', () => {
+      const decision = classifyUpstreamError({
+        status: 404,
+        bodyText: '{"error":{"message":"model does not exist"}}',
+        providerName: 'OpenRouter (Key #1)',
+        modelOwnedByGateway: false,
+      });
+      expect(decision.kind).toBe('failFast');
+      if (decision.kind !== 'failFast') return;
+      expect(decision.httpStatus).toBe(400);
+      expect(decision.errorCode).toBe('INVALID_REQUEST');
+      expect(decision.surfaceMessage).toBe('model does not exist');
+    });
+
+    test('client-supplied 410 -> failFast 400', () => {
+      const decision = classifyUpstreamError({
+        status: 410,
+        providerName: 'Cloudflare (Key #1)',
+        modelOwnedByGateway: false,
+      });
+      expect(decision.kind).toBe('failFast');
+    });
+
+    test('omitting the flag keeps the conservative failFast default', () => {
+      const decision = classifyUpstreamError({ status: 404, providerName: PROVIDER });
+      expect(decision.kind).toBe('failFast');
+    });
+  });
+
+  describe('empty completions', () => {
+    test('zero content chunks -> retryable, never success', () => {
+      // Measured: cerebras zai-glm-4.7 with max_tokens:20 returns 200 + [DONE]
+      // and no content at all, because reasoning ate the budget.
+      const decision = classifyUpstreamError({
+        status: 200,
+        providerName: 'Cerebras (Key #1)',
+        errorKind: 'empty-completion',
+      });
+      expect(decision.kind).toBe('retryable');
+      if (decision.kind !== 'retryable') return;
+      expect(decision.reason).toContain('no content');
+    });
+  });
+
   describe('failFast: client-side errors', () => {
     test('400 -> failFast INVALID_REQUEST status 400', () => {
       const decision = classifyUpstreamError({

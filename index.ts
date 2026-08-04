@@ -461,8 +461,31 @@ const extractRetryAfter = (err: unknown): number | undefined => {
  * classifier. First-token timeouts are surfaced via Error.message because
  * they are produced inline by the streaming retry loop, not the OpenAI SDK.
  */
+/**
+ * Raised when an upstream completes with HTTP 200 but yields zero content
+ * chunks. Most often a reasoning model whose thinking consumed the whole
+ * `max_tokens` budget (see services/reasoning.ts). Thrown into the retry loop so
+ * the existing failure bookkeeping — failCount, recordFailure, classification,
+ * rotation — handles it exactly like any other provider failure. Reporting it as
+ * a success is what let a silently-empty provider look healthy.
+ */
+class EmptyCompletionError extends Error {
+  constructor(
+    public readonly providerName: string,
+    public readonly sawReasoning: boolean,
+    public readonly finishReason: string | null,
+  ) {
+    super(
+      `${providerName} returned no content` +
+        (sawReasoning ? ` (reasoning consumed the budget, finish_reason=${finishReason ?? 'n/a'})` : ''),
+    );
+    this.name = 'EmptyCompletionError';
+  }
+}
+
 const classifyErrorKind = (err: unknown, status: number | undefined): UpstreamErrorKind => {
   const msg = err instanceof Error ? err.message : '';
+  if (err instanceof EmptyCompletionError) return 'empty-completion';
   if (msg.startsWith('First token timeout')) return 'first-token-timeout';
   if (typeof status === 'number' && status > 0) return 'http';
   if (err && typeof err === 'object') {
@@ -2075,6 +2098,11 @@ const server = Bun.serve({
         }
         const allowedProviders = resolvedAllowedProviders;
         const modelAliases = route.modelAliases;
+        // The model id was chosen by US, not the caller, when it comes from a
+        // model_config registry row. Combined per-attempt with stripped routes
+        // (`auto`, display-name pins -> provider default) and alias remaps, this
+        // decides who owns a 404/410: see services/retry-classifier.ts.
+        const modelFromRegistry = modelConfigProvider !== undefined;
         const compatibleProviders = [...allowedProviders].filter(p => configuredProviders.has(p));
         const candidateList = trackedServices
           .filter(ts => allowedProviders.has(ts.service.provider))
@@ -2324,6 +2352,7 @@ const server = Bun.serve({
                 bodyText: extractErrorBody(err),
                 providerName: service.name,
                 errorKind: errKind,
+                modelOwnedByGateway: shouldStripModel || !!alias || modelFromRegistry,
               });
               retryDecisionsTotal.inc({
                 provider: service.provider,
@@ -2621,6 +2650,15 @@ const server = Bun.serve({
                       calculateHealthScore(tracked)
                     );
                     emitChunk(service, firstResult.value);
+                  } else if (firstResult.done && !started) {
+                    // Zero content chunks on a fresh stream. NOT a success: hand it
+                    // to the retry loop so we rotate instead of closing an empty
+                    // stream and marking the provider healthy.
+                    throw new EmptyCompletionError(
+                      service.name,
+                      (service as any).lastStreamSawReasoning === true,
+                      (service as any).lastStreamFinishReason ?? null,
+                    );
                   } else if (firstResult.done) {
                     started = true;
                     tracked.metrics.successCount++;
@@ -2793,6 +2831,7 @@ const server = Bun.serve({
 
                   const errKind = classifyErrorKind(err, status);
                   const decision = classifyUpstreamError({
+                    modelOwnedByGateway: shouldStripModel || !!streamAlias || modelFromRegistry,
                     status: status ?? 0,
                     bodyText: extractErrorBody(err),
                     providerName: service.name,

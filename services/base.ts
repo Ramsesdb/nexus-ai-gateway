@@ -14,6 +14,7 @@ import type {
     getTextContent
 } from '../types';
 import { logger } from '../logger';
+import { withReasoningReserve } from './reasoning';
 
 /**
  * Configuration options for OpenAI-compatible services
@@ -39,6 +40,15 @@ export abstract class BaseOpenAIService implements AIService {
     protected readonly model: string;
     protected readonly extraParams: Record<string, unknown>;
     public lastStreamUsage: { prompt_tokens: number; completion_tokens: number } | null = null;
+    /**
+     * True when the last stream carried `delta.reasoning` / `delta.reasoning_content`.
+     * Reasoning is deliberately NOT yielded as content (nemotron-class models
+     * otherwise leak their thinking into the visible answer); this flag lets the
+     * caller explain an empty completion — see `isReasoningBudgetExhausted`.
+     */
+    public lastStreamSawReasoning = false;
+    /** `finish_reason` from the last stream, or null if the upstream never sent one. */
+    public lastStreamFinishReason: string | null = null;
 
     constructor(options: OpenAIServiceOptions) {
         this.provider = options.provider;
@@ -74,16 +84,23 @@ export abstract class BaseOpenAIService implements AIService {
      * would handle the raw upstream stream.
      */
     async *chat(messages: ChatMessage[], options: ChatOptions = {}): AsyncGenerator<ChatStreamChunk, void, unknown> {
+        this.lastStreamSawReasoning = false;
+        this.lastStreamFinishReason = null;
         try {
             const { model, ...restOptions } = options;
             const resolvedModel = model || this.model;
+            // Reasoning models spend most of their completion budget on thinking
+            // before emitting any content, so the caller's max_tokens is treated
+            // as a floor on *visible* output. Without this, a small cap yields an
+            // empty answer with finish_reason=length. See services/reasoning.ts.
+            const tunedOptions = withReasoningReserve(restOptions, resolvedModel);
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const completion = await (this.client.chat.completions.create as any)({
                 messages: this.formatMessages(messages),
                 model: resolvedModel,
                 stream: true,
                 ...this.extraParams,
-                ...restOptions,
+                ...tunedOptions,
             });
 
             for await (const chunk of completion) {
@@ -94,7 +111,16 @@ export abstract class BaseOpenAIService implements AIService {
                         completion_tokens: ch.usage.completion_tokens || 0,
                     };
                 }
-                const delta = ch.choices?.[0]?.delta;
+                const choice = ch.choices?.[0];
+                if (choice?.finish_reason) {
+                    this.lastStreamFinishReason = choice.finish_reason;
+                }
+                const delta = choice?.delta;
+                // Observed but never forwarded: some models put thinking here and
+                // some (nemotron) also duplicate it into `content`.
+                if (delta?.reasoning || delta?.reasoning_content) {
+                    this.lastStreamSawReasoning = true;
+                }
                 const content = delta?.content;
                 if (content) {
                     yield content;
@@ -127,13 +153,14 @@ export abstract class BaseOpenAIService implements AIService {
         try {
             const { model, ...restOptions } = options;
             const resolvedModel = model || this.model;
+            const tunedOptions = withReasoningReserve(restOptions, resolvedModel);
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const completion = await (this.client.chat.completions.create as any)({
                 messages: this.formatMessages(messages),
                 model: resolvedModel,
                 stream: false,
                 ...this.extraParams,
-                ...restOptions,
+                ...tunedOptions,
             });
 
             return completion;

@@ -9,13 +9,29 @@
  * Taxonomy (see README "Error Handling and Retry Classification"):
  *
  *   failFast (return to client, do NOT rotate provider):
- *     - 400, 422, 404            -> INVALID_REQUEST  (client request is the bug)
+ *     - 400, 422                 -> INVALID_REQUEST  (client request is the bug)
+ *     - 404, 410 (client model)  -> INVALID_REQUEST  (client asked for a model nobody has)
  *     - 413                      -> INVALID_REQUEST  (payload too large; preserved status)
  *     - 401, 403 from upstream   -> UPSTREAM_ERROR (502, gateway misconfig)
  *
  *   retryable (rotate to next provider):
  *     - 408, 409, 429, 5xx
  *     - network / timeout / first-token-timeout
+ *     - empty-completion (upstream returned zero content chunks)
+ *     - 404, 410 when the model came from OUR registry (see below)
+ *
+ * WHO OWNS A 404?
+ * ---------------
+ * A 404 "unknown model" has two opposite culprits behind one status code:
+ *
+ *   the client invented a model  -> their bug  -> failFast 400 (don't waste the pool)
+ *   OUR registry/env advertised  -> our bug    -> ROTATE, and flag the stale row
+ *
+ * Treating the second case as failFast is what breaks failover in practice: a
+ * single stale row (e.g. an OpenRouter default whose `:free` variant was retired)
+ * kills every request that touches that provider first — including `auto` — and
+ * the per-provider `modelAliases` further down the chain never get a chance to
+ * run. Callers must therefore pass `modelOwnedByGateway`.
  */
 
 import type { ErrorCode } from '../errors';
@@ -30,7 +46,12 @@ export type RetryDecision =
       surfaceMessage: string;
     };
 
-export type UpstreamErrorKind = 'network' | 'timeout' | 'first-token-timeout' | 'http';
+export type UpstreamErrorKind =
+  | 'network'
+  | 'timeout'
+  | 'first-token-timeout'
+  | 'empty-completion'
+  | 'http';
 
 export interface ClassifyInput {
   /** Upstream HTTP status, or 0 for network/timeout/first-token-timeout errors. */
@@ -41,6 +62,14 @@ export interface ClassifyInput {
   providerName: string;
   /** Discriminator for non-HTTP errors. Defaults to 'http'. */
   errorKind?: UpstreamErrorKind;
+  /**
+   * True when the model string sent upstream came from the gateway's own
+   * configuration rather than from the client — i.e. a `model_config` registry
+   * row, or a provider's configured default on a stripped route (`auto` and
+   * display-name pins). Flips 404/410 from failFast to retryable, because in
+   * that case the bad model id is ours, not the caller's.
+   */
+  modelOwnedByGateway?: boolean;
 }
 
 const FAILFAST_GENERIC_FALLBACK = 'Provider rejected request';
@@ -97,6 +126,12 @@ export function classifyUpstreamError(input: ClassifyInput): RetryDecision {
   if (kind === 'first-token-timeout') {
     return { kind: 'retryable', reason: 'first-token timeout' };
   }
+  if (kind === 'empty-completion') {
+    // Upstream answered 200 but produced zero content chunks. Most often a
+    // reasoning model whose thinking consumed the whole max_tokens budget.
+    // Never report this as success: rotate.
+    return { kind: 'retryable', reason: 'upstream produced no content' };
+  }
 
   const status = input.status;
 
@@ -130,12 +165,22 @@ export function classifyUpstreamError(input: ClassifyInput): RetryDecision {
     };
   }
 
-  if (status === 404) {
+  // 404 = unknown model, 410 = model retired by the provider. Same remedy, and
+  // the culprit depends on who chose the model id (see header comment).
+  if (status === 404 || status === 410) {
+    if (input.modelOwnedByGateway) {
+      return {
+        kind: 'retryable',
+        reason:
+          `gateway-owned model rejected by ${input.providerName} (status=${status}); ` +
+          'stale registry/default — rotating',
+      };
+    }
     return {
       kind: 'failFast',
       httpStatus: 400,
       errorCode: 'INVALID_REQUEST',
-      reason: 'upstream returned 404 (likely unknown model)',
+      reason: `upstream returned ${status} for a client-supplied model`,
       surfaceMessage: extractCleanMessage(input.bodyText),
     };
   }
